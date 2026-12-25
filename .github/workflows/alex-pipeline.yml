@@ -1,0 +1,131 @@
+name: Alex Coding Pipeline (reusable)
+
+# Reusable workflow for Claude Code on issues produced by GenEye's Alex Vance.
+# Alex (the digital coordinator) creates an issue whose body is the structured
+# spec produced by the multi-agent pipeline. This workflow lets Claude Code
+# implement the task on a branch, then opens a PR whose body carries that spec
+# so human reviewers see exactly what was agreed.
+#
+# Caller must set:
+#   secrets.CLAUDE_CODE_OAUTH_TOKEN  — subscription-billed Claude Code token
+#   secrets.GH_TOKEN                 — token with contents, pull-requests, issues (write)
+# Optional:
+#   secrets.SUPABASE_URL             — if provided together with service key, PR-opened event
+#   secrets.SUPABASE_SERVICE_ROLE_KEY   is POSTed to the coding_task_notifications table
+#   inputs.model                     — override the Claude model (default: claude-sonnet-4-6)
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        type: string
+        required: false
+        default: claude-sonnet-4-6
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      GH_TOKEN:
+        required: true
+      SUPABASE_URL:
+        required: false
+      SUPABASE_SERVICE_ROLE_KEY:
+        required: false
+
+jobs:
+  claude:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: anthropics/claude-code-action@beta
+        id: claude
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GH_TOKEN }}
+          model: ${{ inputs.model }}
+          custom_instructions: |
+            Implement the requested task completely. Commit all changes with a clear commit message.
+            Do NOT create a pull request. A workflow step will handle PR creation automatically after you finish.
+
+      - name: Open PR with agent spec
+        if: success()
+        id: autopr
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          git fetch --all
+
+          BRANCH=$(git branch -r \
+            | grep "origin/claude/issue-${ISSUE_NUM}-" \
+            | sed "s|.*origin/||" \
+            | sort \
+            | tail -1)
+
+          echo "Detected branch: $BRANCH"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BRANCH" ]; then
+            echo "No branch found for issue #$ISSUE_NUM — Claude may have made no changes."
+            exit 0
+          fi
+
+          EXISTING=$(gh pr list --repo "$REPO" --head "$BRANCH" --json number,url --jq '.[0]' 2>/dev/null || echo "")
+
+          if [ -n "$EXISTING" ] && [ "$EXISTING" != "null" ]; then
+            PR_NUM=$(echo "$EXISTING" | python3 -c "import sys,json; print(json.load(sys.stdin)['number'])")
+            PR_URL=$(echo "$EXISTING" | python3 -c "import sys,json; print(json.load(sys.stdin)['url'])")
+            echo "PR #$PR_NUM already exists: $PR_URL"
+          else
+            # Strip the trailing "@claude ..." dispatch line from the issue body
+            SPEC=$(echo "$ISSUE_BODY" | awk '/^---$/{exit} {print}')
+
+            PR_BODY=$(cat <<EOF
+          Closes #${ISSUE_NUM}
+
+          > Automated implementation by Claude Code from the agent-produced spec below.
+          > Review the diff against the acceptance criteria before merging.
+
+          ${SPEC}
+          EOF
+          )
+
+            PR_URL=$(gh pr create \
+              --repo "$REPO" \
+              --base main \
+              --head "$BRANCH" \
+              --title "feat: ${ISSUE_TITLE}" \
+              --body "$PR_BODY")
+
+            PR_NUM=$(echo "$PR_URL" | grep -oE '[0-9]+$')
+            echo "Created PR #$PR_NUM: $PR_URL"
+          fi
+
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Notify GenEye of PR
+        if: success() && steps.autopr.outputs.pr_number != '' && secrets.SUPABASE_URL != '' && secrets.SUPABASE_SERVICE_ROLE_KEY != ''
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          PR_NUM: ${{ steps.autopr.outputs.pr_number }}
+          PR_URL: ${{ steps.autopr.outputs.pr_url }}
+          BRANCH: ${{ steps.autopr.outputs.branch }}
+        run: |
+          curl -s -o /dev/null -w "%{http_code}" \
+            -X POST "$SUPABASE_URL/rest/v1/coding_task_notifications" \
+            -H "apikey: $SUPABASE_SERVICE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            -d "{\"repo\":\"$REPO\",\"issue_number\":$ISSUE_NUM,\"pr_number\":$PR_NUM,\"pr_url\":\"$PR_URL\",\"branch\":\"$BRANCH\",\"status\":\"pr_opened\"}"
