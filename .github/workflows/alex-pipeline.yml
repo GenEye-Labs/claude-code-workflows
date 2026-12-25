@@ -175,7 +175,7 @@ jobs:
           echo "$COMMENT" | gh pr comment "$PR_NUM" --repo "$REPO" --body-file -
 
       - name: Notify GenEye of PR
-        if: success() && steps.autopr.outputs.pr_number != '' && secrets.SUPABASE_URL != '' && secrets.SUPABASE_SERVICE_ROLE_KEY != ''
+        if: success() && steps.autopr.outputs.pr_number != ''
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -185,6 +185,10 @@ jobs:
           PR_URL: ${{ steps.autopr.outputs.pr_url }}
           BRANCH: ${{ steps.autopr.outputs.branch }}
         run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_KEY" ]; then
+            echo "Supabase notification skipped — secrets not configured."
+            exit 0
+          fi
           curl -s -o /dev/null -w "%{http_code}" \
             -X POST "$SUPABASE_URL/rest/v1/coding_task_notifications" \
             -H "apikey: $SUPABASE_SERVICE_KEY" \
