@@ -111,6 +111,69 @@ jobs:
           echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
 
+      - name: Verifier Agent — check PR against acceptance criteria
+        if: success() && steps.autopr.outputs.pr_number != ''
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ steps.autopr.outputs.pr_number }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -e
+
+          # Extract just the acceptance criteria block from the Alex-produced issue body
+          CRITERIA=$(echo "$ISSUE_BODY" | awk '/^## Acceptance criteria/{flag=1;next} /^## /{flag=0} flag' | grep -E '^\- \[.\]' || true)
+
+          if [ -z "$CRITERIA" ]; then
+            echo "No acceptance criteria found in issue body — skipping verifier."
+            exit 0
+          fi
+
+          # Get the diff (capped so we don't blow the context window)
+          DIFF=$(gh pr diff "$PR_NUM" --repo "$REPO" 2>/dev/null | head -c 40000)
+
+          # Install Claude Code CLI (one-shot, uses OAuth token for subscription billing)
+          npm install -g @anthropic-ai/claude-code --silent 2>&1 | tail -2
+
+          # Build the verifier prompt
+          PROMPT=$(cat <<EOF
+          You are the Code Verifier Agent for GenEye. Review the PR diff against the acceptance criteria listed below.
+
+          For EACH criterion:
+          - If the diff clearly satisfies it, output: ✅ <criterion>
+          - If the diff clearly does NOT satisfy it, output: ❌ <criterion> — <one-line why>
+          - If you can't tell from the diff alone (e.g. needs a runtime check), output: ⚠️ <criterion> — <what needs manual verification>
+
+          End with a single summary line: "Verifier: N/M criteria clearly met."
+
+          Keep each line short. Do not quote the diff. Do not propose code changes — a human will review.
+
+          ACCEPTANCE CRITERIA (issue #${ISSUE_NUM}):
+          ${CRITERIA}
+
+          PR DIFF (possibly truncated):
+          ${DIFF}
+          EOF
+          )
+
+          # Run the verifier in headless print mode; CLAUDE_CODE_OAUTH_TOKEN env is picked up automatically
+          VERDICT=$(claude -p "$PROMPT" --model claude-haiku-4-5-20251001 2>&1 | head -c 8000 || echo "Verifier could not complete.")
+
+          # Post as PR comment
+          COMMENT=$(cat <<EOF
+          ## 🔍 Verifier Agent Review
+
+          ${VERDICT}
+
+          ---
+          *Automated verification against the agent-produced acceptance criteria. A human reviewer still has final approval.*
+          EOF
+          )
+
+          echo "$COMMENT" | gh pr comment "$PR_NUM" --repo "$REPO" --body-file -
+
       - name: Notify GenEye of PR
         if: success() && steps.autopr.outputs.pr_number != '' && secrets.SUPABASE_URL != '' && secrets.SUPABASE_SERVICE_ROLE_KEY != ''
         env:
