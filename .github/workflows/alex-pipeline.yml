@@ -26,9 +26,14 @@ on:
         required: true
       GH_TOKEN:
         required: true
-      SUPABASE_URL:
+      # Webhook endpoint hosted by the GenEye app. Receives the PR-opened
+      # event and inserts coding_task_notifications on the caller's behalf
+      # using its own service-role client (so the service_role never ships
+      # to GitHub Actions). Replaces the old SUPABASE_URL +
+      # SUPABASE_SERVICE_ROLE_KEY pair.
+      GENEYE_NOTIFY_URL:
         required: false
-      SUPABASE_SERVICE_ROLE_KEY:
+      GENEYE_NOTIFY_SECRET:
         required: false
 
 jobs:
@@ -177,8 +182,8 @@ jobs:
       - name: Notify GenEye of PR
         if: success() && steps.autopr.outputs.pr_number != ''
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GENEYE_NOTIFY_URL: ${{ secrets.GENEYE_NOTIFY_URL }}
+          GENEYE_NOTIFY_SECRET: ${{ secrets.GENEYE_NOTIFY_SECRET }}
           REPO: ${{ github.repository }}
           ISSUE_NUM: ${{ github.event.issue.number }}
           ISSUE_BODY: ${{ github.event.issue.body }}
@@ -186,16 +191,16 @@ jobs:
           PR_URL: ${{ steps.autopr.outputs.pr_url }}
           BRANCH: ${{ steps.autopr.outputs.branch }}
         run: |
-          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_KEY" ]; then
-            echo "Supabase notification skipped — secrets not configured."
+          if [ -z "$GENEYE_NOTIFY_URL" ] || [ -z "$GENEYE_NOTIFY_SECRET" ]; then
+            echo "GenEye notification skipped — GENEYE_NOTIFY_URL / GENEYE_NOTIFY_SECRET not configured."
             exit 0
           fi
 
           # Alex tags the issue body with its tenant: <!-- geneye:customer_id=UUID -->.
-          # If present, forward it. If absent (older issues), the DB trigger
-          # (migration 20261225180002) will try to resolve customer_id from
-          # worker_coding_tasks; failing that, the insert RAISEs and the logs
-          # below show the HTTP status so this is debuggable.
+          # If present, forward it. If absent (older issues), the app's DB
+          # trigger (migration 20261225180002) resolves customer_id from
+          # worker_coding_tasks. If that fails too, the endpoint returns 502
+          # and this step fails loudly below.
           CUSTOMER_ID=$(printf '%s' "$ISSUE_BODY" \
             | grep -oE '<!-- geneye:customer_id=[^ ]+ -->' \
             | sed -E 's/<!-- geneye:customer_id=([^ ]+) -->/\1/' \
@@ -214,14 +219,12 @@ jobs:
           fi
 
           STATUS=$(curl -s -o /tmp/resp.txt -w "%{http_code}" \
-            -X POST "$SUPABASE_URL/rest/v1/coding_task_notifications" \
-            -H "apikey: $SUPABASE_SERVICE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
+            -X POST "$GENEYE_NOTIFY_URL" \
+            -H "X-GenEye-Secret: $GENEYE_NOTIFY_SECRET" \
             -H "Content-Type: application/json" \
-            -H "Prefer: return=minimal" \
             -d "$PAYLOAD")
 
-          echo "Supabase notification HTTP $STATUS"
+          echo "GenEye notification HTTP $STATUS"
           if [ "$STATUS" -ge 300 ]; then
             echo "Response body:"
             cat /tmp/resp.txt
