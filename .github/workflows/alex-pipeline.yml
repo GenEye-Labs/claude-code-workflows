@@ -181,6 +181,7 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           REPO: ${{ github.repository }}
           ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
           PR_NUM: ${{ steps.autopr.outputs.pr_number }}
           PR_URL: ${{ steps.autopr.outputs.pr_url }}
           BRANCH: ${{ steps.autopr.outputs.branch }}
@@ -189,10 +190,40 @@ jobs:
             echo "Supabase notification skipped — secrets not configured."
             exit 0
           fi
-          curl -s -o /dev/null -w "%{http_code}" \
+
+          # Alex tags the issue body with its tenant: <!-- geneye:customer_id=UUID -->.
+          # If present, forward it. If absent (older issues), the DB trigger
+          # (migration 20261225180002) will try to resolve customer_id from
+          # worker_coding_tasks; failing that, the insert RAISEs and the logs
+          # below show the HTTP status so this is debuggable.
+          CUSTOMER_ID=$(printf '%s' "$ISSUE_BODY" \
+            | grep -oE '<!-- geneye:customer_id=[^ ]+ -->' \
+            | sed -E 's/<!-- geneye:customer_id=([^ ]+) -->/\1/' \
+            | head -1)
+
+          if [ -n "$CUSTOMER_ID" ]; then
+            PAYLOAD=$(jq -cn \
+              --arg repo "$REPO" --argjson issue "$ISSUE_NUM" --argjson pr "$PR_NUM" \
+              --arg url "$PR_URL" --arg branch "$BRANCH" --arg cid "$CUSTOMER_ID" \
+              '{repo:$repo, issue_number:$issue, pr_number:$pr, pr_url:$url, branch:$branch, status:"pr_opened", customer_id:$cid}')
+          else
+            PAYLOAD=$(jq -cn \
+              --arg repo "$REPO" --argjson issue "$ISSUE_NUM" --argjson pr "$PR_NUM" \
+              --arg url "$PR_URL" --arg branch "$BRANCH" \
+              '{repo:$repo, issue_number:$issue, pr_number:$pr, pr_url:$url, branch:$branch, status:"pr_opened"}')
+          fi
+
+          STATUS=$(curl -s -o /tmp/resp.txt -w "%{http_code}" \
             -X POST "$SUPABASE_URL/rest/v1/coding_task_notifications" \
             -H "apikey: $SUPABASE_SERVICE_KEY" \
             -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
             -H "Content-Type: application/json" \
             -H "Prefer: return=minimal" \
-            -d "{\"repo\":\"$REPO\",\"issue_number\":$ISSUE_NUM,\"pr_number\":$PR_NUM,\"pr_url\":\"$PR_URL\",\"branch\":\"$BRANCH\",\"status\":\"pr_opened\"}"
+            -d "$PAYLOAD")
+
+          echo "Supabase notification HTTP $STATUS"
+          if [ "$STATUS" -ge 300 ]; then
+            echo "Response body:"
+            cat /tmp/resp.txt
+            exit 1
+          fi
